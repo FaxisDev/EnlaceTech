@@ -128,6 +128,36 @@ export default function SettingsView({ snapshot, run, say }: Props & { say: Say 
         </Section>
 
         <Section
+          title="Descarga automática"
+          text="Descargar cada archivo en cuanto Rapidgator lo permita, sin tener que pulsar Descargar."
+        >
+          <FormControlLabel
+            sx={{ ml: -0.75, alignItems: "flex-start", "& .MuiFormControlLabel-label": { pt: "7px" } }}
+            control={
+              <Switch
+                checked={snapshot.autoDownload}
+                onChange={(e) => void run("set_auto_download", { enabled: e.target.checked })}
+              />
+            }
+            label={
+              <Box>
+                <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                  Descargar los enlaces en cuanto estén disponibles
+                </Typography>
+                <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
+                  Vale para toda la lista. Con una cuenta gratuita se descargan de uno en uno; con premium,
+                  hasta tres a la vez.
+                </Typography>
+              </Box>
+            }
+          />
+          <Typography variant="caption" sx={{ display: "block", mt: 1.25, color: "text.disabled", maxWidth: 440 }}>
+            Si cancelas una descarga, o si falla tres veces seguidas, ese archivo queda a la espera de que lo
+            inicies tú. Es el mismo interruptor que está arriba de la lista de enlaces.
+          </Typography>
+        </Section>
+
+        <Section
           title="En segundo plano"
           text={`Qué pasa al cerrar la ventana. El icono de EnlaceTech se queda en ${TRAY_PLACE}.`}
         >
@@ -159,7 +189,7 @@ export default function SettingsView({ snapshot, run, say }: Props & { say: Say 
 
         <Section
           title="Avisos"
-          text="Una notificación del sistema cuando un enlace que estaba en espera ya se puede descargar."
+          text="Una notificación del sistema cuando un enlace que estaba en espera ya se puede descargar y cuando termina una descarga."
           last
         >
           <FormControlLabel
@@ -173,7 +203,7 @@ export default function SettingsView({ snapshot, run, say }: Props & { say: Say 
             label={
               <Box>
                 <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                  Avisar cuando un enlace quede listo
+                  Avisar cuando un enlace quede listo o termine de descargarse
                 </Typography>
                 <Typography variant="caption" sx={{ color: "text.secondary", display: "block" }}>
                   Solo si EnlaceTech no está en primer plano: si la estás mirando, ya lo ves en la lista.

@@ -12,7 +12,7 @@ import type { View } from "./components/Sidebar";
 import { useSnapshot } from "./hooks/useSnapshot";
 import { call, errorText, isMac } from "./lib/bridge";
 import type { Run, Say } from "./lib/types";
-import { navy, theme } from "./theme";
+import { glow, navy, theme } from "./theme";
 
 interface Toast {
   key: number;
@@ -66,6 +66,8 @@ export default function App() {
             minWidth: 0,
             minHeight: 0,
             bgcolor: navy.base,
+            backgroundImage: glow.main,
+            backgroundRepeat: "no-repeat",
             pt: isMac ? 5.5 : 3.5,
           }}
         >

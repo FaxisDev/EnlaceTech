@@ -2,7 +2,7 @@
 // plain browser (`npm run dev` without Tauri). It is loaded behind
 // `import.meta.env.DEV`, so production builds do not include it.
 //
-// Query string switches: `?signedout` and `?empty`.
+// Query string switches: `?signedout`, `?empty`, `?free`, `?limit` and `?auto`.
 
 import type { AddReport, LinkItem, Snapshot } from "./types";
 
@@ -25,6 +25,8 @@ function link(partial: Partial<LinkItem> & { id: string }): LinkItem {
     addedAt: now,
     checkedAt: now - 3 * 60_000,
     savedPath: null,
+    ticketAt: null,
+    autoPaused: false,
     checking: false,
     received: 0,
     speed: 0,
@@ -38,6 +40,7 @@ const sample: LinkItem[] = [
     name: "Documental.Oceanos.2160p.part1.rar",
     size: 4.2 * GB,
     status: "available",
+    ticketAt: now - 4 * 60_000,
   }),
   link({
     id: "a2",
@@ -60,8 +63,8 @@ const sample: LinkItem[] = [
     name: "Plantillas.Presentaciones.2026.7z",
     size: 96 * MB,
     status: "unavailable",
-    reason: "Rapidgator solo permite esta descarga con una cuenta premium.",
-    rawReason: "This file can be downloaded by premium only",
+    reason: "Alcanzaste el límite de descargas por hora de tu cuenta de Rapidgator.",
+    rawReason: "You have reached your hourly downloads limit. Please, try again later. Don`t want to wait? Upgrade to Premium and forget about delays!",
   }),
   link({
     id: "a5",
@@ -102,17 +105,25 @@ let snap: Snapshot = {
   defaultDir: true,
   intervalMinutes: 15,
   rememberPassword: true,
+  autoDownload: query.has("auto"),
   notifications: true,
   keepInTray: true,
   account: signedOut
     ? null
-    : { email: "tu@correo.com", isPremium: true, premiumEnd: 1830000000, trafficLeft: 38 * GB, trafficTotal: 120 * GB },
+    : { email: "tu@correo.com", isPremium: !query.has("free") && !query.has("limit"), premiumEnd: 1830000000, trafficLeft: 38 * GB, trafficTotal: 120 * GB },
   signedIn: !signedOut,
   ready: true,
   checking: false,
   lastCheck: now - 3 * 60_000,
   nextCheck: now + 12 * 60_000,
   notice: null,
+  quota: query.has("limit")
+    ? {
+        until: now + 37 * 60_000,
+        reason: "Alcanzaste el límite de descargas por hora de tu cuenta de Rapidgator.",
+        raw: "You have reached your hourly downloads limit. Please, try again later.",
+      }
+    : null,
 };
 
 const listeners = new Map<string, Set<Handler>>();
@@ -185,11 +196,20 @@ export async function call(cmd: string, args: Record<string, unknown> = {}): Pro
       }
       return;
     case "start_download":
-      if (id) patch(id, { status: "downloading", received: 0, speed: 9.6 * MB, reason: null, rawReason: null });
+      if (id) patch(id, { status: "downloading", received: 0, speed: 9.6 * MB, reason: null, rawReason: null, autoPaused: false });
       return;
     case "cancel_download":
-      if (id) patch(id, { status: "available", received: 0, speed: 0 });
+      if (id) patch(id, { status: "available", received: 0, speed: 0, autoPaused: true });
       return;
+    case "set_auto_download": {
+      const enabled = Boolean(args.enabled);
+      update((s) => ({
+        ...s,
+        autoDownload: enabled,
+        links: enabled ? s.links.map((l) => ({ ...l, autoPaused: false })) : s.links,
+      }));
+      return null;
+    }
     case "login":
       if (!args.password) throw "Escribe tu correo y tu contraseña de Rapidgator.";
       update((s) => ({
@@ -210,6 +230,11 @@ export async function call(cmd: string, args: Record<string, unknown> = {}): Pro
     case "set_interval":
       update((s) => ({ ...s, intervalMinutes: Number(args.minutes), nextCheck: Date.now() + Number(args.minutes) * 60_000 }));
       return;
+    case "copy_link": {
+      const found = snap.links.find((l) => l.id === id);
+      if (found) await navigator.clipboard?.writeText(found.url).catch(() => {});
+      return null;
+    }
     case "set_keep_in_tray":
       update((s) => ({ ...s, keepInTray: Boolean(args.enabled) }));
       return;

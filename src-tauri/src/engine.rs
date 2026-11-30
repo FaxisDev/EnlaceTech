@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::model::{Account, LinkItem, Persisted, Settings, Status};
+use crate::model::{Account, LinkItem, Persisted, Quota, Settings, Status, StoredTicket};
 use crate::rapidgator::{self, Api, ApiError};
 use crate::secrets::{self, Secret};
 
@@ -29,6 +29,19 @@ const BATCH: usize = 25;
 const PROBE_GAP: Duration = Duration::from_millis(400);
 /// A transfer that receives nothing for this long is given up.
 const STALL: Duration = Duration::from_secs(60);
+/// A download link younger than this cannot have expired yet.
+const TICKET_FRESH_MS: u64 = 2 * 60 * 1000;
+
+/// Downloads that automatic mode keeps going at once. A free account may only
+/// download one file at a time.
+const AUTO_PARALLEL_FREE: usize = 1;
+const AUTO_PARALLEL_PREMIUM: usize = 3;
+/// Automatic attempts at one file that may fail in a row before it is left for
+/// the user. Each attempt can cost one of the account's downloads.
+const AUTO_TRIES: u8 = 3;
+
+const MINUTE_MS: u64 = 60 * 1000;
+const HOUR_MS: u64 = 60 * MINUTE_MS;
 
 /// Runs an API call with the current token and, if Rapidgator says the session
 /// is gone, opens a new one and tries exactly once more.
@@ -54,6 +67,7 @@ pub struct Snapshot {
     default_dir: bool,
     interval_minutes: u32,
     remember_password: bool,
+    auto_download: bool,
     notifications: bool,
     keep_in_tray: bool,
     account: Option<Account>,
@@ -64,6 +78,17 @@ pub struct Snapshot {
     last_check: Option<u64>,
     next_check: Option<u64>,
     notice: Option<String>,
+    /// Present while Rapidgator's download limit is known to be in force.
+    quota: Option<QuotaView>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaView {
+    /// When the app will ask Rapidgator again.
+    until: u64,
+    reason: Option<String>,
+    raw: Option<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -93,6 +118,9 @@ struct Data {
     last_check: Option<u64>,
     next_check: Option<u64>,
     notice: Option<String>,
+    /// Download links Rapidgator already handed out, by link id.
+    tickets: HashMap<String, StoredTicket>,
+    quota: Quota,
 }
 
 impl Data {
@@ -130,6 +158,40 @@ impl LinkItem {
             self.raw_reason = Some(clean(details));
         }
     }
+}
+
+/// A limit Rapidgator puts on the whole account, as opposed to a problem with one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Hourly,
+    Daily,
+    Other,
+}
+
+/// How fetching the file with a download link ended badly.
+enum Transfer {
+    /// The server would not serve the file with that link.
+    Rejected(String),
+    /// The link worked; the download itself broke.
+    Broken(DlError),
+}
+
+impl From<std::io::Error> for Transfer {
+    fn from(error: std::io::Error) -> Self {
+        Transfer::Broken(error.into())
+    }
+}
+
+/// How a download ended, without the details.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Done,
+    /// The user cancelled it.
+    Stopped,
+    /// Rapidgator would not hand out a download link.
+    Refused,
+    /// The transfer failed.
+    Broke,
 }
 
 enum DlError {
@@ -170,6 +232,8 @@ pub struct Engine {
     tray_text: Mutex<String>,
     data: Mutex<Data>,
     downloads: Mutex<HashMap<String, CancellationToken>>,
+    /// Automatic downloads of each file that failed in a row, by link id.
+    auto_failures: Mutex<HashMap<String, u8>>,
     /// Names of the links that became downloadable during the check in progress.
     fresh: Mutex<Vec<String>>,
     checking: AtomicBool,
@@ -195,15 +259,25 @@ impl Engine {
             mut links,
             mut settings,
             account,
+            mut tickets,
+            quota,
         } = std::fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
 
-        // A download that was running when the app closed has to be checked again.
+        tickets.retain(|id, _| links.iter().any(|l| &l.id == id));
         for link in &mut links {
-            if link.status == Status::Downloading {
-                link.status = Status::Pending;
+            let holds_link = tickets.contains_key(&link.id);
+            if !holds_link {
+                link.ticket_at = None;
+            }
+            // A download cut short by closing the app starts over. And "available"
+            // only means something while the link Rapidgator gave is still held.
+            let interrupted = link.status == Status::Downloading;
+            let orphaned = link.status == Status::Available && !holds_link;
+            if interrupted || orphaned {
+                link.status = if holds_link { Status::Available } else { Status::Pending };
             }
         }
         if !INTERVALS.contains(&settings.interval_minutes) {
@@ -221,9 +295,12 @@ impl Engine {
                 links,
                 settings,
                 account,
+                tickets,
+                quota,
                 ..Default::default()
             }),
             downloads: Mutex::new(HashMap::new()),
+            auto_failures: Mutex::new(HashMap::new()),
             fresh: Mutex::new(Vec::new()),
             checking: AtomicBool::new(false),
             rerun: AtomicBool::new(false),
@@ -265,8 +342,14 @@ impl Engine {
         self.run_check(None, false).await;
 
         loop {
-            let minutes = self.with(|d| d.settings.interval_minutes.max(1));
-            let wait = Duration::from_secs(u64::from(minutes) * 60);
+            let (minutes, blocked_until) =
+                self.with(|d| (d.settings.interval_minutes.max(1), d.quota.blocked_until));
+            let mut wait = Duration::from_secs(u64::from(minutes) * 60);
+            // If a download limit lifts before the next round, check right then.
+            let now = now_ms();
+            if let Some(until) = blocked_until.filter(|until| *until > now) {
+                wait = wait.min(Duration::from_millis(until - now + 15_000));
+            }
             self.with(|d| d.next_check = Some(now_ms() + wait.as_millis() as u64));
             self.emit();
             tokio::select! {
@@ -298,6 +381,7 @@ impl Engine {
 
     pub fn snapshot(&self) -> Snapshot {
         let default_dir = self.default_dir();
+        let now = now_ms();
         self.with(|d| Snapshot {
             links: d.links.clone(),
             download_dir: d
@@ -308,6 +392,7 @@ impl Engine {
             default_dir: d.settings.download_dir.is_none(),
             interval_minutes: d.settings.interval_minutes,
             remember_password: d.settings.remember_password,
+            auto_download: d.settings.auto_download,
             notifications: d.settings.notifications,
             keep_in_tray: d.settings.keep_in_tray,
             account: d.account.clone(),
@@ -317,6 +402,15 @@ impl Engine {
             last_check: d.last_check,
             next_check: d.next_check,
             notice: d.notice.clone(),
+            quota: d
+                .quota
+                .blocked_until
+                .filter(|until| *until > now)
+                .map(|until| QuotaView {
+                    until,
+                    reason: d.quota.reason.clone(),
+                    raw: d.quota.raw.clone(),
+                }),
         })
     }
 
@@ -346,6 +440,8 @@ impl Engine {
                 links: d.links.clone(),
                 settings: d.settings.clone(),
                 account: d.account.clone(),
+                tickets: d.tickets.clone(),
+                quota: d.quota.clone(),
             })
         });
         let Ok(bytes) = bytes else { return };
@@ -398,7 +494,11 @@ impl Engine {
         if let Some(cancel) = lock(&self.downloads).remove(id) {
             cancel.cancel();
         }
-        self.with(|d| d.links.retain(|l| l.id != id));
+        self.with(|d| {
+            d.links.retain(|l| l.id != id);
+            d.tickets.remove(id);
+        });
+        lock(&self.auto_failures).remove(id);
         self.save().await;
         self.emit();
     }
@@ -407,6 +507,11 @@ impl Engine {
         self.with(|d| d.links.retain(|l| l.status != Status::Completed));
         self.save().await;
         self.emit();
+    }
+
+    /// The link as the user pasted it.
+    pub fn link_url(&self, id: &str) -> Option<String> {
+        self.with(|d| d.link_mut(id).map(|l| l.url.clone()))
     }
 
     pub fn saved_path(&self, id: &str) -> Option<PathBuf> {
@@ -431,6 +536,33 @@ impl Engine {
         self.wake.notify_one();
         self.emit();
         Ok(())
+    }
+
+    /// Turns automatic downloads on or off. Turning them on is a request to
+    /// download everything that can be downloaded, so files that were stopped
+    /// or given up on get another go.
+    pub async fn set_auto_download(self: &Arc<Self>, enabled: bool) {
+        self.with(|d| {
+            d.settings.auto_download = enabled;
+            if !enabled {
+                return;
+            }
+            let Data { links, tickets, .. } = d;
+            for link in links.iter_mut() {
+                link.auto_paused = false;
+                if link.status == Status::Failed && tickets.contains_key(&link.id) {
+                    link.status = Status::Available;
+                    link.reason = None;
+                    link.raw_reason = None;
+                }
+            }
+        });
+        if enabled {
+            lock(&self.auto_failures).clear();
+            self.auto_start();
+        }
+        self.save().await;
+        self.emit();
     }
 
     pub async fn set_notifications(&self, enabled: bool) {
@@ -490,19 +622,25 @@ impl Engine {
         self.app.notification().builder().title(title).body(body).show()
     }
 
-    /// Tells the user about the links that just became downloadable, unless
-    /// they turned notifications off or are already looking at the list.
-    fn announce(&self) {
-        let names = std::mem::take(&mut *lock(&self.fresh));
-        if names.is_empty() || !self.with(|d| d.settings.notifications) {
-            return;
+    /// Whether a notification is worth sending: the user wants them and is not
+    /// already looking at the list.
+    fn may_notify(&self) -> bool {
+        if !self.with(|d| d.settings.notifications) {
+            return false;
         }
         let watching = self
             .app
             .get_webview_window("main")
             .and_then(|window| window.is_focused().ok())
             .unwrap_or(false);
-        if watching {
+        !watching
+    }
+
+    /// Tells the user about the links that just became downloadable and are
+    /// waiting for them to press Download.
+    fn announce(&self) {
+        let names = std::mem::take(&mut *lock(&self.fresh));
+        if names.is_empty() || !self.may_notify() {
             return;
         }
         let (title, body) = availability_message(&names);
@@ -553,6 +691,15 @@ impl Engine {
             d.password = None;
             d.account = None;
             d.notice = None;
+            // Download links and limits belong to the account that just left.
+            d.tickets.clear();
+            d.quota = Quota::default();
+            for link in &mut d.links {
+                link.ticket_at = None;
+                if link.status == Status::Available {
+                    link.status = Status::Pending;
+                }
+            }
         });
         self.persist_secret().await;
         self.save().await;
@@ -662,9 +809,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Checks `only` (or every link). With `force`, links already known to be
-    /// available are asked again too.
-    pub async fn run_check(&self, only: Option<Vec<String>>, force: bool) {
+    /// Checks `only` (or every link). `manual` says the user asked for it; a
+    /// known download limit then does not keep it from asking Rapidgator again.
+    pub async fn run_check(self: &Arc<Self>, only: Option<Vec<String>>, manual: bool) {
         if self.checking.swap(true, Ordering::SeqCst) {
             // A check is already running; it will go around once more when done.
             self.rerun.store(true, Ordering::SeqCst);
@@ -672,10 +819,15 @@ impl Engine {
         }
 
         let mut only = only;
-        let mut force = force;
+        let mut manual = manual;
         loop {
-            let outcome = self.check_pass(only.take(), force).await;
+            let outcome = self.check_pass(only.take(), manual).await;
             self.announce();
+            // Not after a round that failed: with Rapidgator out of reach, the
+            // downloads would fail too and use up their automatic attempts.
+            if outcome.is_ok() {
+                self.auto_start();
+            }
             self.with(|d| {
                 for link in &mut d.links {
                     link.checking = false;
@@ -697,7 +849,7 @@ impl Engine {
             if !self.rerun.swap(false, Ordering::SeqCst) {
                 break;
             }
-            force = false;
+            manual = false;
         }
 
         self.checking.store(false, Ordering::SeqCst);
@@ -705,12 +857,11 @@ impl Engine {
         self.emit();
     }
 
-    /// One round: account info, existence of every link (in batches), and a
-    /// download probe for the ones that exist. `Ok(false)` means there was
-    /// nothing to do.
-    async fn check_pass(&self, only: Option<Vec<String>>, force: bool) -> Result<bool, ApiError> {
-        // (id, was already available)
-        let targets: Vec<(String, bool)> = self.with(|d| {
+    /// One round: account info, whether each file still exists (in batches),
+    /// and a download link for the files that do not hold one yet.
+    /// `Ok(false)` means there was nothing to do.
+    async fn check_pass(&self, only: Option<Vec<String>>, manual: bool) -> Result<bool, ApiError> {
+        let targets: Vec<String> = self.with(|d| {
             if !d.signed_in() {
                 return Vec::new();
             }
@@ -720,7 +871,7 @@ impl Engine {
                     continue;
                 }
                 link.checking = true;
-                targets.push((link.id.clone(), link.status == Status::Available));
+                targets.push(link.id.clone());
             }
             targets
         });
@@ -739,15 +890,19 @@ impl Engine {
             d.account = Some(account);
         });
 
+        // Files that exist and still need a download link.
+        let mut wanting: Vec<String> = Vec::new();
+
         for batch in targets.chunks(BATCH) {
-            let urls: Vec<String> = batch.iter().map(|(id, _)| rapidgator::canonical(id)).collect();
+            let urls: Vec<String> = batch.iter().map(|id| rapidgator::canonical(id)).collect();
             let rows = authed!(self, |token| self.api.check_links(&token, &urls))?;
             let now = now_ms();
 
-            let to_probe: Vec<String> = self.with(|d| {
-                let mut to_probe = Vec::new();
-                for (index, (id, was_available)) in batch.iter().enumerate() {
-                    let Some(link) = d.link_mut(id) else { continue };
+            self.with(|d| {
+                let Data { links, tickets, settings, .. } = d;
+                let auto = settings.auto_download;
+                for (index, id) in batch.iter().enumerate() {
+                    let Some(link) = links.iter_mut().find(|l| &l.id == id) else { continue };
                     if link.busy() {
                         link.checking = false;
                         continue;
@@ -767,73 +922,209 @@ impl Engine {
                             if row.size.is_some() {
                                 link.size = row.size;
                             }
-                            if force || !*was_available {
-                                to_probe.push(id.clone());
-                            } else {
+                            if tickets.contains_key(id) {
+                                // It already holds a download link. Asking for
+                                // another would spend one more of the account's
+                                // downloads for nothing.
                                 link.checking = false;
+                                // With automatic downloads on, a download that
+                                // failed is tried again with the same link.
+                                let retry = auto && !link.auto_paused && link.status == Status::Failed;
+                                let stale = matches!(
+                                    link.status,
+                                    Status::Pending | Status::Unavailable | Status::Missing
+                                );
+                                if stale || retry {
+                                    link.status = Status::Available;
+                                    link.reason = None;
+                                    link.raw_reason = None;
+                                }
+                            } else {
+                                wanting.push(id.clone());
                             }
                         }
                         Some(_) => {
                             link.mark_missing("NO ACCESS");
+                            link.ticket_at = None;
                             link.checking = false;
+                            tickets.remove(id);
                         }
                         // Rapidgator said nothing about this link: leave it as it was.
                         None => link.checking = false,
                     }
                 }
-                to_probe
             });
             self.emit();
-
-            // Asking for the download link is the only way to know whether
-            // Rapidgator will actually let this account download the file now.
-            for (n, id) in to_probe.iter().enumerate() {
-                if n > 0 {
-                    tokio::time::sleep(PROBE_GAP).await;
-                }
-                let outcome = authed!(self, |token| self.api.download(&token, id));
-                let now = now_ms();
-                match outcome {
-                    Ok(ticket) => self.with(|d| {
-                        let Some(link) = d.link_mut(id) else { return };
-                        link.checking = false;
-                        if link.busy() {
-                            return;
-                        }
-                        link.checked_at = Some(now);
-                        if link.status != Status::Available {
-                            let name = link.name.clone().unwrap_or_else(|| "Un enlace".to_owned());
-                            lock(&self.fresh).push(name);
-                        }
-                        link.status = Status::Available;
-                        link.raw_reason = None;
-                        link.reason = (ticket.delay > 0).then(|| {
-                            format!(
-                                "Rapidgator pide esperar {} antes de empezar la descarga.",
-                                human_secs(ticket.delay)
-                            )
-                        });
-                    }),
-                    Err(ApiError::Api { status, details }) if status != 401 => self.with(|d| {
-                        let Some(link) = d.link_mut(id) else { return };
-                        link.checking = false;
-                        if link.busy() {
-                            return;
-                        }
-                        link.checked_at = Some(now);
-                        link.refuse(status, &details);
-                    }),
-                    Err(error) => return Err(error),
-                }
-                self.emit();
-            }
         }
+
+        self.request_links(&wanting, manual).await?;
         Ok(true)
+    }
+
+    /// Asks Rapidgator for the download link of each file in `ids`, in order.
+    ///
+    /// It is the only way to know whether the account may download a file now,
+    /// but on a free account each request that succeeds uses up one of the few
+    /// downloads allowed per hour. So a link that is granted is kept for the
+    /// real download, and the loop stops at the first answer that says the
+    /// account hit a limit: the rest would get the same answer.
+    async fn request_links(&self, ids: &[String], manual: bool) -> Result<(), ApiError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+
+        // While a limit is known to be in force, automatic checks do not ask.
+        let limited = self.with(|d| d.quota.blocked_until.is_some_and(|until| until > now_ms()));
+        if limited && !manual {
+            self.with(|d| {
+                let (reason, raw) = (d.quota.reason.clone(), d.quota.raw.clone());
+                for link in d.links.iter_mut().filter(|l| ids.contains(&l.id)) {
+                    link.checking = false;
+                    if link.busy() {
+                        continue;
+                    }
+                    link.status = Status::Unavailable;
+                    link.reason = reason.clone();
+                    link.raw_reason = raw.clone();
+                }
+            });
+            self.emit();
+            return Ok(());
+        }
+
+        for (n, id) in ids.iter().enumerate() {
+            if n > 0 {
+                tokio::time::sleep(PROBE_GAP).await;
+            }
+            match self.request_ticket(id).await {
+                Ok(_) => self.with(|d| {
+                    let auto = d.settings.auto_download;
+                    let Some(link) = d.link_mut(id) else { return };
+                    link.checking = false;
+                    if link.busy() {
+                        return;
+                    }
+                    link.checked_at = Some(now_ms());
+                    // A file that is about to download itself needs no "you can
+                    // download it now": the notice comes when it is done.
+                    let waits_for_user = !auto || link.auto_paused;
+                    if link.status != Status::Available && waits_for_user {
+                        let name = link.name.clone().unwrap_or_else(|| "Un enlace".to_owned());
+                        lock(&self.fresh).push(name);
+                    }
+                    link.status = Status::Available;
+                    link.reason = None;
+                    link.raw_reason = None;
+                }),
+                Err(ApiError::Api { status, details }) if status != 401 => {
+                    // A limit on the account applies to every file still waiting.
+                    let whole_account = account_limit(&details).is_some();
+                    let refused: &[String] = if whole_account {
+                        &ids[n..]
+                    } else {
+                        std::slice::from_ref(id)
+                    };
+                    let now = now_ms();
+                    self.with(|d| {
+                        for link in d.links.iter_mut().filter(|l| refused.contains(&l.id)) {
+                            link.checking = false;
+                            if link.busy() {
+                                continue;
+                            }
+                            link.checked_at = Some(now);
+                            link.refuse(status, &details);
+                        }
+                    });
+                    if whole_account {
+                        self.emit();
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            self.emit();
+        }
+        Ok(())
+    }
+
+    /// Asks Rapidgator for the download link of one file and keeps the answer:
+    /// the link if it grants one, or how long to hold off if the account hit a
+    /// limit.
+    async fn request_ticket(&self, id: &str) -> Result<StoredTicket, ApiError> {
+        let outcome = authed!(self, |token| self.api.download(&token, id));
+        let now = now_ms();
+        match outcome {
+            Ok(ticket) => {
+                let stored = StoredTicket {
+                    url: ticket.url,
+                    obtained_at: now,
+                    ready_at: now + ticket.delay.min(3600) * 1000,
+                };
+                self.with(|d| {
+                    d.quota = Quota {
+                        last_ticket_at: Some(now),
+                        ..Quota::default()
+                    };
+                    if let Some(link) = d.link_mut(id) {
+                        link.ticket_at = Some(now);
+                        d.tickets.insert(id.to_owned(), stored.clone());
+                    }
+                });
+                Ok(stored)
+            }
+            Err(ApiError::Api { status, details }) => {
+                if let Some(limit) = account_limit(&details) {
+                    self.with(|d| {
+                        d.quota.blocked_until = Some(retry_at(limit, now, d.quota.last_ticket_at));
+                        d.quota.reason = Some(explain(&details));
+                        d.quota.raw = Some(clean(&details));
+                    });
+                    // Have the next automatic check wait for the limit to lift.
+                    self.wake.notify_one();
+                }
+                Err(ApiError::Api { status, details })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn forget_ticket(&self, id: &str) {
+        self.with(|d| {
+            d.tickets.remove(id);
+            if let Some(link) = d.link_mut(id) {
+                link.ticket_at = None;
+            }
+        });
     }
 
     // ──────────────────────────── downloads ────────────────────────────
 
+    /// The user asked to download a file.
     pub fn start_download(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        // Their request also lets automatic downloads take the file up again.
+        lock(&self.auto_failures).remove(id);
+        self.begin_download(id, false)
+    }
+
+    /// Starts every download that automatic mode is due to start: the files
+    /// that are ready, as many at a time as the account allows.
+    fn auto_start(self: &Arc<Self>) {
+        loop {
+            let next = self.with(|d| {
+                if !d.settings.auto_download || !d.signed_in() {
+                    return None;
+                }
+                let premium = d.account.as_ref().is_some_and(|a| a.is_premium);
+                next_automatic(&d.links, premium).map(str::to_owned)
+            });
+            let Some(id) = next else { break };
+            if self.begin_download(&id, true).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn begin_download(self: &Arc<Self>, id: &str, automatic: bool) -> Result<(), String> {
         self.with(|d| {
             if !d.signed_in() {
                 return Err("Inicia sesión en Ajustes para descargar.".to_owned());
@@ -845,6 +1136,7 @@ impl Engine {
                 return Err("Ese archivo ya se está descargando.".to_owned());
             }
             link.status = Status::Downloading;
+            link.auto_paused = false;
             link.checking = false;
             link.received = 0;
             link.speed = 0;
@@ -860,17 +1152,25 @@ impl Engine {
 
         let engine = self.clone();
         let id = id.to_owned();
-        tauri::async_runtime::spawn(async move { engine.download_task(id, cancel).await });
+        tauri::async_runtime::spawn(async move { engine.download_task(id, cancel, automatic).await });
         Ok(())
     }
 
+    /// The user stopped a download.
     pub fn cancel_download(&self, id: &str) {
-        if let Some(cancel) = lock(&self.downloads).get(id) {
-            cancel.cancel();
-        }
+        let Some(cancel) = lock(&self.downloads).get(id).cloned() else {
+            return;
+        };
+        // Otherwise automatic mode would start it again right away.
+        self.with(|d| {
+            if let Some(link) = d.link_mut(id) {
+                link.auto_paused = true;
+            }
+        });
+        cancel.cancel();
     }
 
-    async fn download_task(&self, id: String, cancel: CancellationToken) {
+    async fn download_task(self: &Arc<Self>, id: String, cancel: CancellationToken, automatic: bool) {
         // Path of the partial file, so it can be removed if the download does not finish.
         let part: Mutex<Option<PathBuf>> = Mutex::new(None);
         let outcome = tokio::select! {
@@ -885,9 +1185,38 @@ impl Engine {
         }
         lock(&self.downloads).remove(&id);
 
-        self.with(|d| {
-            let Some(link) = d.link_mut(&id) else { return };
+        let ended = match &outcome {
+            Ok(_) => Ended::Done,
+            Err(DlError::Cancelled) => Ended::Stopped,
+            Err(DlError::Refused(..)) => Ended::Refused,
+            Err(DlError::Failed(_)) => Ended::Broke,
+        };
+        // An automatic download that keeps failing is left for the user after
+        // a few attempts, so it cannot go on spending the account's downloads.
+        let gave_up = {
+            let mut failures = lock(&self.auto_failures);
+            match ended {
+                Ended::Done => {
+                    failures.remove(&id);
+                    false
+                }
+                Ended::Stopped => false,
+                Ended::Refused | Ended::Broke if automatic => {
+                    let count = failures.entry(id.clone()).or_insert(0);
+                    *count += 1;
+                    *count >= AUTO_TRIES
+                }
+                Ended::Refused | Ended::Broke => false,
+            }
+        };
+
+        let name = self.with(|d| {
+            let holds_link = d.tickets.contains_key(&id);
+            let link = d.link_mut(&id)?;
             link.speed = 0;
+            if gave_up {
+                link.auto_paused = true;
+            }
             match outcome {
                 Ok(path) => {
                     link.status = Status::Completed;
@@ -899,7 +1228,8 @@ impl Engine {
                     }
                 }
                 Err(DlError::Cancelled) => {
-                    link.status = Status::Available;
+                    // Still downloadable as long as the link Rapidgator gave is held.
+                    link.status = if holds_link { Status::Available } else { Status::Pending };
                     link.reason = None;
                     link.received = 0;
                 }
@@ -915,7 +1245,24 @@ impl Engine {
                     link.received = 0;
                 }
             }
+            Some(link.name.clone().unwrap_or_else(|| "Un archivo".to_owned()))
         });
+
+        if let Some(name) = name {
+            if ended == Ended::Done && self.may_notify() {
+                let _ = self.notify("Descarga terminada", &name);
+            } else if gave_up && self.may_notify() {
+                let body = format!("{name}. Falló {AUTO_TRIES} veces seguidas; reinténtala desde la lista.");
+                let _ = self.notify("No se pudo descargar", &body);
+            }
+        }
+
+        // The next file in line. Not after a download that broke: if the
+        // connection is down the rest would break too, so they wait for the
+        // next check.
+        if ended != Ended::Broke {
+            self.auto_start();
+        }
         self.save().await;
         self.emit();
     }
@@ -925,28 +1272,6 @@ impl Engine {
             .with(|d| d.link_mut(id).map(|l| (l.name.clone(), l.size)))
             .ok_or(DlError::Cancelled)?;
 
-        let ticket = authed!(self, |token| self.api.download(&token, id))?;
-
-        if ticket.delay > 0 {
-            let message = format!(
-                "Rapidgator pide esperar {} antes de empezar…",
-                human_secs(ticket.delay)
-            );
-            self.with(|d| {
-                if let Some(link) = d.link_mut(id) {
-                    link.reason = Some(message);
-                }
-            });
-            self.emit();
-            tokio::time::sleep(Duration::from_secs(ticket.delay.min(3600))).await;
-            self.with(|d| {
-                if let Some(link) = d.link_mut(id) {
-                    link.reason = None;
-                }
-            });
-            self.emit();
-        }
-
         let dir = self.download_dir();
         tokio::fs::create_dir_all(&dir).await.map_err(|error| {
             DlError::Failed(format!(
@@ -955,15 +1280,91 @@ impl Engine {
             ))
         })?;
 
+        // Use the download link this file already holds: asking Rapidgator for
+        // another would count as one more download on a free account.
+        let held = self.with(|d| d.tickets.get(id).cloned());
+        // If the server turns down a link that was kept for a while, it has
+        // probably expired and a new one is worth asking for. Not so for one
+        // just handed out: another would fare the same and cost a download.
+        let mut reused = held
+            .as_ref()
+            .is_some_and(|t| now_ms().saturating_sub(t.obtained_at) > TICKET_FRESH_MS);
+        let mut ticket = match held {
+            Some(ticket) => ticket,
+            None => self.request_ticket(id).await?,
+        };
+
+        loop {
+            self.wait_until_ready(id, &ticket).await;
+            let outcome = self
+                .transfer(id, &ticket.url, &dir, known_name.clone(), known_size, part)
+                .await;
+            match outcome {
+                Ok(path) => {
+                    self.forget_ticket(id);
+                    return Ok(path);
+                }
+                // Probably expired: ask for a new one, once.
+                Err(Transfer::Rejected(_)) if reused => {
+                    self.forget_ticket(id);
+                    ticket = self.request_ticket(id).await?;
+                    reused = false;
+                }
+                Err(Transfer::Rejected(message)) => {
+                    self.forget_ticket(id);
+                    return Err(DlError::Failed(message));
+                }
+                // The link itself was fine, so it is kept for the retry.
+                Err(Transfer::Broken(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Rapidgator can ask to wait a little before a download link is used.
+    async fn wait_until_ready(&self, id: &str, ticket: &StoredTicket) {
+        let now = now_ms();
+        if ticket.ready_at <= now {
+            return;
+        }
+        let wait = Duration::from_millis(ticket.ready_at - now);
+        let message = format!(
+            "Rapidgator pide esperar {} antes de empezar…",
+            human_secs(wait.as_secs().max(1))
+        );
+        let set_reason = |reason: Option<String>| {
+            self.with(|d| {
+                if let Some(link) = d.link_mut(id) {
+                    link.reason = reason;
+                }
+            });
+            self.emit();
+        };
+        set_reason(Some(message));
+        tokio::time::sleep(wait).await;
+        set_reason(None);
+    }
+
+    /// Fetches the file behind a download link into `dir`.
+    async fn transfer(
+        &self,
+        id: &str,
+        url: &str,
+        dir: &Path,
+        known_name: Option<String>,
+        known_size: Option<u64>,
+        part: &Mutex<Option<PathBuf>>,
+    ) -> Result<PathBuf, Transfer> {
+        let broken = |message: String| Transfer::Broken(DlError::Failed(message));
+
         let response = self
             .api
             .http()
-            .get(&ticket.url)
+            .get(url)
             .send()
             .await
-            .map_err(|e| DlError::Failed(rapidgator::describe(&e)))?;
+            .map_err(|e| broken(rapidgator::describe(&e)))?;
         if !response.status().is_success() {
-            return Err(DlError::Failed(format!(
+            return Err(Transfer::Rejected(format!(
                 "El servidor de Rapidgator respondió con HTTP {}.",
                 response.status().as_u16()
             )));
@@ -974,7 +1375,7 @@ impl Engine {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim_start().starts_with("text/html"));
         if is_page {
-            return Err(DlError::Failed(
+            return Err(Transfer::Rejected(
                 "Rapidgator devolvió una página web en lugar del archivo. Vuelve a comprobar el enlace."
                     .into(),
             ));
@@ -984,7 +1385,7 @@ impl Engine {
         let name = known_name
             .or_else(|| disposition_name(response.headers()))
             .unwrap_or_else(|| id.to_owned());
-        let target = unique_path(&dir, &sanitize(&name));
+        let target = unique_path(dir, &sanitize(&name));
         let partial = part_of(&target);
         *lock(part) = Some(partial.clone());
 
@@ -997,11 +1398,11 @@ impl Engine {
         self.progress(id, 0, total, 0);
 
         loop {
-            let next = tokio::time::timeout(STALL, stream.next()).await.map_err(|_| {
-                DlError::Failed("La descarga se detuvo: no llegaron datos durante un minuto.".into())
-            })?;
+            let next = tokio::time::timeout(STALL, stream.next())
+                .await
+                .map_err(|_| broken("La descarga se detuvo: no llegaron datos durante un minuto.".into()))?;
             let Some(chunk) = next else { break };
-            let chunk = chunk.map_err(|e| DlError::Failed(rapidgator::describe(&e)))?;
+            let chunk = chunk.map_err(|e| broken(rapidgator::describe(&e)))?;
             file.write_all(&chunk).await?;
             received += chunk.len() as u64;
 
@@ -1018,9 +1419,7 @@ impl Engine {
         drop(file);
 
         if total.is_some_and(|total| received < total) {
-            return Err(DlError::Failed(
-                "La conexión se cortó antes de terminar la descarga.".into(),
-            ));
+            return Err(broken("La conexión se cortó antes de terminar la descarga.".into()));
         }
         tokio::fs::rename(&partial, &target).await?;
         *lock(part) = None;
@@ -1099,6 +1498,22 @@ fn tray_summary(links: &[LinkItem]) -> String {
     }
 }
 
+/// The file automatic mode should start now, if any: one that is ready and was
+/// not set aside, while the account has room for another download. The oldest
+/// download link goes first, being the closest to expiring.
+fn next_automatic(links: &[LinkItem], premium: bool) -> Option<&str> {
+    let room = if premium { AUTO_PARALLEL_PREMIUM } else { AUTO_PARALLEL_FREE };
+    let active = links.iter().filter(|l| l.status == Status::Downloading).count();
+    if active >= room {
+        return None;
+    }
+    links
+        .iter()
+        .filter(|l| l.status == Status::Available && !l.auto_paused)
+        .min_by_key(|l| l.ticket_at.unwrap_or(u64::MAX))
+        .map(|l| l.id.as_str())
+}
+
 /// Title and body of the notification for links that became downloadable.
 fn availability_message(names: &[String]) -> (String, String) {
     const SHOWN: usize = 3;
@@ -1125,13 +1540,59 @@ fn clean(details: &str) -> String {
     text.chars().take(240).collect()
 }
 
+/// Whether a refusal is about the account as a whole (a download limit) and
+/// not about one file. It decides whether asking for other files makes sense.
+fn account_limit(details: &str) -> Option<Limit> {
+    let d = details.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| d.contains(w));
+
+    if has(&["hourly"]) {
+        Some(Limit::Hourly)
+    } else if has(&["daily"]) {
+        Some(Limit::Daily)
+    } else if has(&[
+        "limit",
+        "quota",
+        "traffic",
+        "bandwidth",
+        "wait",
+        "delay",
+        "same time",
+        "simultaneous",
+        "parallel",
+    ]) {
+        Some(Limit::Other)
+    } else {
+        None
+    }
+}
+
+/// When to ask Rapidgator again after it reported `limit` at `now`.
+fn retry_at(limit: Limit, now: u64, last_ticket_at: Option<u64>) -> u64 {
+    match limit {
+        // An hourly limit lifts an hour after the downloads that filled it. If
+        // this app requested the last one, that moment is known; otherwise
+        // (the downloads were made elsewhere) try again sooner than an hour.
+        Limit::Hourly => match last_ticket_at.map(|at| at + HOUR_MS + MINUTE_MS) {
+            Some(lifts) if lifts > now + 2 * MINUTE_MS => lifts.min(now + HOUR_MS + MINUTE_MS),
+            _ => now + 20 * MINUTE_MS,
+        },
+        Limit::Daily => now + 2 * HOUR_MS,
+        Limit::Other => now + 30 * MINUTE_MS,
+    }
+}
+
 /// A Spanish explanation of why Rapidgator refused a download. It is a best
 /// guess from the wording; the original message is always shown next to it.
 fn explain(details: &str) -> String {
     let d = details.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| d.contains(w));
 
-    let text = if has(&["traffic", "quota", "bandwidth"]) {
+    let text = if has(&["hourly"]) {
+        "Alcanzaste el límite de descargas por hora de tu cuenta de Rapidgator."
+    } else if has(&["daily"]) {
+        "Alcanzaste el límite de descargas por día de tu cuenta de Rapidgator."
+    } else if has(&["traffic", "quota", "bandwidth"]) {
         "Se agotó el tráfico de descarga de tu cuenta. Se volverá a intentar en la próxima comprobación."
     } else if has(&["same time", "simultaneous", "parallel", "already downloading"]) {
         "Tu cuenta ya tiene otra descarga en curso en Rapidgator."
@@ -1264,6 +1725,40 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The message a free account gets, exactly as Rapidgator sends it.
+    const HOURLY: &str = "Error. You have reached your hourly downloads limit. Please, try again later. Don`t want to wait? Upgrade to Premium and forget about delays!";
+
+    #[test]
+    fn tells_account_limits_from_problems_with_one_file() {
+        assert_eq!(account_limit(HOURLY), Some(Limit::Hourly));
+        assert!(explain(HOURLY).contains("por hora"));
+        assert_eq!(
+            account_limit("Error: You have reached your daily downloads limit"),
+            Some(Limit::Daily)
+        );
+        assert_eq!(
+            account_limit("Error: You have reached quota of premium downloaded information"),
+            Some(Limit::Other)
+        );
+        // These are about the file: other files may still be downloadable.
+        assert_eq!(account_limit("Error: This file can be downloaded by premium only"), None);
+        assert_eq!(account_limit("Error: File not found"), None);
+    }
+
+    #[test]
+    fn waits_for_the_hourly_limit_to_lift() {
+        let now = 10 * HOUR_MS;
+        // The app got its last download link 20 minutes ago: the hour ends in 40.
+        let last = now - 20 * MINUTE_MS;
+        assert_eq!(retry_at(Limit::Hourly, now, Some(last)), last + HOUR_MS + MINUTE_MS);
+        // Unknown when the hour started: try again soon, not in a full hour.
+        assert_eq!(retry_at(Limit::Hourly, now, None), now + 20 * MINUTE_MS);
+        // More than an hour since the last link and still limited: same.
+        assert_eq!(retry_at(Limit::Hourly, now, Some(now - 3 * HOUR_MS)), now + 20 * MINUTE_MS);
+        assert_eq!(retry_at(Limit::Daily, now, Some(last)), now + 2 * HOUR_MS);
+        assert_eq!(retry_at(Limit::Other, now, None), now + 30 * MINUTE_MS);
+    }
+
     #[test]
     fn the_tray_sums_up_the_list() {
         let with = |statuses: &[Status]| -> Vec<LinkItem> {
@@ -1288,6 +1783,43 @@ mod tests {
             ])),
             "2 listas para descargar · 1 descargándose · 3 en espera"
         );
+    }
+
+    #[test]
+    fn automatic_mode_picks_what_to_download_next() {
+        let link = |id: &str, status: Status, ticket_at: u64| LinkItem {
+            id: id.to_owned(),
+            status,
+            ticket_at: Some(ticket_at),
+            ..Default::default()
+        };
+
+        // Nothing is ready.
+        let waiting = [link("a", Status::Unavailable, 0), link("b", Status::Completed, 0)];
+        assert_eq!(next_automatic(&waiting, false), None);
+
+        // The oldest download link goes first, wherever it is in the list.
+        let ready = [link("new", Status::Available, 900), link("old", Status::Available, 100)];
+        assert_eq!(next_automatic(&ready, false), Some("old"));
+
+        // A file the user stopped is left alone.
+        let mut stopped = ready.clone();
+        stopped[1].auto_paused = true;
+        assert_eq!(next_automatic(&stopped, false), Some("new"));
+
+        // A free account downloads one file at a time; premium, a few.
+        let busy = [
+            link("x", Status::Downloading, 1),
+            link("y", Status::Available, 2),
+            link("z", Status::Available, 3),
+        ];
+        assert_eq!(next_automatic(&busy, false), None);
+        assert_eq!(next_automatic(&busy, true), Some("y"));
+        let full: Vec<LinkItem> = (0..AUTO_PARALLEL_PREMIUM)
+            .map(|n| link(&format!("d{n}"), Status::Downloading, 1))
+            .chain([link("y", Status::Available, 2)])
+            .collect();
+        assert_eq!(next_automatic(&full, true), None);
     }
 
     #[test]

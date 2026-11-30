@@ -7,6 +7,7 @@ mod tray;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, State, WebviewWindow, WindowEvent};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -26,7 +27,7 @@ async fn add_links(engine: Shared<'_>, text: String) -> Result<AddReport, String
         engine.save().await;
         engine.emit();
         let engine = engine.inner().clone();
-        tauri::async_runtime::spawn(async move { engine.run_check(Some(new_ids), true).await });
+        tauri::async_runtime::spawn(async move { engine.run_check(Some(new_ids), false).await });
     }
     Ok(report)
 }
@@ -120,6 +121,12 @@ async fn set_interval(engine: Shared<'_>, minutes: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn set_auto_download(engine: Shared<'_>, enabled: bool) -> Result<(), String> {
+    engine.inner().set_auto_download(enabled).await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn set_notifications(engine: Shared<'_>, enabled: bool) -> Result<(), String> {
     engine.set_notifications(enabled).await;
     Ok(())
@@ -134,6 +141,17 @@ async fn test_notification(engine: Shared<'_>) -> Result<(), String> {
 async fn set_keep_in_tray(engine: Shared<'_>, enabled: bool) -> Result<(), String> {
     engine.set_keep_in_tray(enabled).await;
     Ok(())
+}
+
+/// Puts a link, as the user pasted it, on the clipboard.
+#[tauri::command]
+async fn copy_link(app: AppHandle, engine: Shared<'_>, id: String) -> Result<(), String> {
+    let url = engine
+        .link_url(&id)
+        .ok_or_else(|| "Ese enlace ya no está en la lista.".to_owned())?;
+    app.clipboard()
+        .write_text(url)
+        .map_err(|_| "No se pudo copiar el enlace.".to_owned())
 }
 
 /// Shows a downloaded file in Finder / Explorer / the file manager.
@@ -173,6 +191,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let engine = Engine::new(app.handle());
             app.manage(engine.clone());
@@ -212,9 +231,11 @@ pub fn run() {
             pick_download_dir,
             reset_download_dir,
             set_interval,
+            set_auto_download,
             set_notifications,
             test_notification,
             set_keep_in_tray,
+            copy_link,
             reveal,
             open_download_dir,
         ])

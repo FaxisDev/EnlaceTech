@@ -40,6 +40,11 @@ export function countdown(target: number | null, now: number): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+/** Time of day, like `16:42`. */
+export function clock(timestamp: number): string {
+  return new Date(timestamp).toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" });
+}
+
 export function longDate(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toLocaleDateString("es", {
     day: "numeric",

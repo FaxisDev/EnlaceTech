@@ -2,14 +2,18 @@ import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import ButtonBase from "@mui/material/ButtonBase";
+import FormControlLabel from "@mui/material/FormControlLabel";
 import InputBase from "@mui/material/InputBase";
+import Switch from "@mui/material/Switch";
+import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import AddRounded from "@mui/icons-material/AddRounded";
+import BoltRounded from "@mui/icons-material/BoltRounded";
 import { useMemo, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 import { useNow } from "../hooks/useSnapshot";
-import { plural } from "../lib/format";
+import { clock, plural } from "../lib/format";
 import type { AddReport, LinkItem, Run, Say, Snapshot, Status } from "../lib/types";
 import { navy, tones } from "../theme";
 import { Mark } from "./Brand";
@@ -53,14 +57,31 @@ export default function LinksView({ snapshot, run, say, onSignIn }: Props) {
   }, [links]);
 
   const shown = filter === "all" ? links : links.filter((l) => GROUP[l.status] === filter);
+  const free = snapshot.account != null && !snapshot.account.isPremium;
+  const auto = snapshot.autoDownload;
+
+  async function setAuto(enabled: boolean) {
+    if ((await run<null>("set_auto_download", { enabled })) === undefined) return;
+    say(
+      enabled
+        ? "Descarga automática activada: cada archivo se descargará en cuanto se pueda."
+        : "Descarga automática desactivada.",
+      enabled ? "success" : "info",
+    );
+  }
 
   return (
     <>
       <Box sx={{ px: 4, pb: 2.5 }}>
-        <Typography variant="h5" component="h1">
-          Enlaces
-        </Typography>
-        <Typography sx={{ color: "text.secondary", mt: 0.25 }}>{summary(links)}</Typography>
+        <Box sx={{ display: "flex", alignItems: "flex-start", gap: 2 }}>
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography variant="h5" component="h1">
+              Enlaces
+            </Typography>
+            <Typography sx={{ color: "text.secondary", mt: 0.25 }}>{summary(links)}</Typography>
+          </Box>
+          <AutoSwitch on={auto} onChange={setAuto} />
+        </Box>
 
         <AddBar run={run} say={say} />
 
@@ -76,6 +97,17 @@ export default function LinksView({ snapshot, run, say, onSignIn }: Props) {
             }
           >
             Inicia sesión en Rapidgator para saber cuáles de tus enlaces se pueden descargar.
+          </Alert>
+        )}
+        {snapshot.quota && snapshot.quota.until > now && (
+          <Alert
+            severity="warning"
+            variant="outlined"
+            sx={{ mt: 1.5, borderColor: "rgba(242, 182, 92, 0.35)", color: "text.primary" }}
+          >
+            {snapshot.quota.reason ?? "Rapidgator limitó las descargas de tu cuenta."} EnlaceTech volverá a
+            pedirlas hacia las {clock(snapshot.quota.until)}; hasta entonces no insiste, para no alargar la
+            espera.
           </Alert>
         )}
         {snapshot.notice && (
@@ -116,7 +148,7 @@ export default function LinksView({ snapshot, run, say, onSignIn }: Props) {
         ) : (
           <Box component="ul" sx={{ listStyle: "none", m: 0, p: 0 }}>
             {shown.map((link) => (
-              <LinkRow key={link.id} link={link} now={now} run={run} />
+              <LinkRow key={link.id} link={link} now={now} run={run} say={say} free={free} auto={auto} />
             ))}
           </Box>
         )}
@@ -136,6 +168,41 @@ function summary(links: LinkItem[]): string {
     waiting > 0 ? `${waiting} en espera` : null,
   ].filter(Boolean);
   return parts.length > 0 ? parts.join(" · ") : "Todo descargado.";
+}
+
+/** Applies to the whole list: every file downloads itself as soon as it can. */
+function AutoSwitch({ on, onChange }: { on: boolean; onChange: (enabled: boolean) => void }) {
+  return (
+    <Tooltip title="Descarga cada archivo en cuanto Rapidgator lo permita, sin tener que pulsar Descargar.">
+      <FormControlLabel
+        labelPlacement="start"
+        control={<Switch size="small" checked={on} onChange={(e) => onChange(e.target.checked)} />}
+        label={
+          <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+            <BoltRounded sx={{ fontSize: 16, color: on ? "primary.main" : "text.disabled", transition: "color 120ms" }} />
+            <Typography variant="body2" sx={{ fontWeight: 600, whiteSpace: "nowrap" }}>
+              Descarga automática
+            </Typography>
+          </Box>
+        }
+        sx={{
+          m: 0,
+          mt: "1px",
+          flexShrink: 0,
+          gap: 1,
+          height: 36,
+          pl: 1.25,
+          pr: 1,
+          borderRadius: "18px",
+          bgcolor: on ? tones.info.wash : navy.surface,
+          border: `1px solid ${on ? "rgba(79, 143, 255, 0.45)" : navy.line}`,
+          color: on ? "text.primary" : "text.secondary",
+          transition: "background-color 120ms, border-color 120ms, color 120ms",
+          "&:hover": { color: "text.primary" },
+        }}
+      />
+    </Tooltip>
+  );
 }
 
 function AddBar({ run, say }: { run: Run; say: Say }) {

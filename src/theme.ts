@@ -10,6 +10,18 @@ export const navy = {
   lineSoft: "#152847",
 } as const;
 
+/**
+ * The one gradient in the app: a faint light in the window's top right corner,
+ * with a dimmer echo at the bottom of the sidebar. Painted over the flat navy.
+ */
+export const glow = {
+  main: [
+    "radial-gradient(520px 280px at 100% 0%, rgba(110, 178, 255, 0.34), transparent 72%)",
+    "radial-gradient(1150px 640px at 100% 0%, rgba(79, 143, 255, 0.20), transparent 70%)",
+  ].join(", "),
+  side: "radial-gradient(440px 340px at 0% 100%, rgba(79, 143, 255, 0.16), transparent 70%)",
+} as const;
+
 /** Colour pairs for states: a foreground and a soft wash to put behind it. */
 export const tones = {
   ok: { fg: "#3FD2A0", wash: "rgba(63, 210, 160, 0.13)" },
@@ -96,7 +108,8 @@ export const theme = createTheme({
         },
       },
     },
-    // Flat: no ripples, no shadows, no gradients.
+    // Flat: no ripples, no shadows, and no gradients on the controls (the
+    // only one is `glow`, behind everything).
     MuiButtonBase: { defaultProps: { disableRipple: true } },
     MuiPaper: {
       defaultProps: { elevation: 0 },

@@ -13,7 +13,7 @@ import { useNow } from "../hooks/useSnapshot";
 import { isMac } from "../lib/bridge";
 import { ago, countdown } from "../lib/format";
 import type { Run, Snapshot } from "../lib/types";
-import { navy, spin, tones } from "../theme";
+import { glow, navy, spin, tones } from "../theme";
 import { Mark } from "./Brand";
 
 export type View = "links" | "settings";
@@ -33,6 +33,8 @@ export default function Sidebar({ snapshot, view, onView, run }: Props) {
       component="aside"
       sx={{
         bgcolor: navy.deep,
+        backgroundImage: glow.side,
+        backgroundRepeat: "no-repeat",
         borderRight: `1px solid ${navy.lineSoft}`,
         display: "flex",
         flexDirection: "column",

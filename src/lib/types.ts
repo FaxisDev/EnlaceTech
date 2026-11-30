@@ -21,6 +21,10 @@ export interface LinkItem {
   addedAt: number;
   checkedAt: number | null;
   savedPath: string | null;
+  /** When Rapidgator handed out the download link this file is holding. */
+  ticketAt: number | null;
+  /** Automatic downloads leave it alone until the user starts it themselves. */
+  autoPaused: boolean;
   checking: boolean;
   received: number;
   speed: number;
@@ -41,6 +45,8 @@ export interface Snapshot {
   defaultDir: boolean;
   intervalMinutes: number;
   rememberPassword: boolean;
+  /** Download every file as soon as Rapidgator allows it. */
+  autoDownload: boolean;
   /** Send a system notification when a link becomes downloadable. */
   notifications: boolean;
   /** Closing the window hides it and the app keeps checking from the tray. */
@@ -52,6 +58,15 @@ export interface Snapshot {
   lastCheck: number | null;
   nextCheck: number | null;
   notice: string | null;
+  /** Present while Rapidgator's download limit is known to be in force. */
+  quota: Quota | null;
+}
+
+export interface Quota {
+  /** When the app will ask Rapidgator again. */
+  until: number;
+  reason: string | null;
+  raw: string | null;
 }
 
 export interface Progress {

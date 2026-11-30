@@ -6,6 +6,7 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import CheckRounded from "@mui/icons-material/CheckRounded";
 import CloseRounded from "@mui/icons-material/CloseRounded";
+import ContentCopyRounded from "@mui/icons-material/ContentCopyRounded";
 import DeleteOutlineRounded from "@mui/icons-material/DeleteOutlineRounded";
 import DownloadRounded from "@mui/icons-material/DownloadRounded";
 import ErrorOutlineRounded from "@mui/icons-material/ErrorOutlineRounded";
@@ -18,7 +19,7 @@ import SouthRounded from "@mui/icons-material/SouthRounded";
 import type { ReactElement } from "react";
 
 import { ago, bytes, duration, nameFromUrl, STATUS } from "../lib/format";
-import type { LinkItem, Run, Status } from "../lib/types";
+import type { LinkItem, Run, Say, Status } from "../lib/types";
 import { mono, navy, spin, tones } from "../theme";
 
 const GLYPH: Record<Status, ReactElement> = {
@@ -35,14 +36,36 @@ interface Props {
   link: LinkItem;
   now: number;
   run: Run;
+  say: Say;
+  /** The account is a free one, where a download link already counts as a download. */
+  free: boolean;
+  /** Automatic downloads are on. */
+  auto: boolean;
 }
 
-export default function LinkRow({ link, now, run }: Props) {
+/** What automatic mode is going to do with a file, when it is not obvious from its state. */
+function autoNote(link: LinkItem): string | null {
+  if (link.status === "available") {
+    return link.autoPaused
+      ? "La descarga automática no la tocará hasta que pulses Descargar."
+      : "En cola: se descargará sola en cuanto le toque.";
+  }
+  if (link.status === "failed") {
+    return link.autoPaused
+      ? "La descarga automática dejó de intentarlo. Pulsa Reintentar para probar otra vez."
+      : "Se volverá a intentar sola en la próxima comprobación.";
+  }
+  return null;
+}
+
+export default function LinkRow({ link, now, run, say, free, auto }: Props) {
   const { label, tone } = STATUS[link.status];
   const color = tones[tone];
   const title = link.name ?? nameFromUrl(link.url);
   const downloading = link.status === "downloading";
   const canRecheck = !downloading && link.status !== "completed";
+  const note = auto ? autoNote(link) : null;
+  const queued = auto && link.status === "available" && !link.autoPaused;
 
   return (
     <Box
@@ -88,6 +111,13 @@ export default function LinkRow({ link, now, run }: Props) {
           )}
         </Typography>
 
+        {link.status === "available" && free && link.ticketAt && !queued && (
+          <Typography variant="caption" sx={{ display: "block", mt: 0.5, color: "text.disabled", textWrap: "pretty" }}>
+            Rapidgator ya contó esta descarga en tu límite por hora ({ago(link.ticketAt, now)}). Conviene
+            descargarla pronto, porque el enlace que dio puede caducar.
+          </Typography>
+        )}
+
         {downloading && <Transfer link={link} />}
 
         {link.reason && (
@@ -120,6 +150,11 @@ export default function LinkRow({ link, now, run }: Props) {
             }}
           >
             Rapidgator: «{link.rawReason}»
+          </Typography>
+        )}
+        {note && (
+          <Typography variant="caption" sx={{ display: "block", mt: 0.5, color: "text.secondary", textWrap: "pretty" }}>
+            {note}
           </Typography>
         )}
       </Box>
@@ -158,6 +193,16 @@ export default function LinkRow({ link, now, run }: Props) {
           </Button>
         )}
 
+        <Tooltip title="Copiar enlace">
+          <IconButton
+            aria-label={`Copiar el enlace de ${title}`}
+            onClick={async () => {
+              if ((await run<null>("copy_link", { id: link.id })) !== undefined) say("Enlace copiado.", "success");
+            }}
+          >
+            <ContentCopyRounded sx={{ fontSize: 16 }} />
+          </IconButton>
+        </Tooltip>
         {canRecheck && (
           <Tooltip title="Comprobar ahora">
             <span>

@@ -13,6 +13,19 @@ use crate::model::Account;
 
 const BASE: &str = "https://rapidgator.net/api/v2";
 
+/// Where the API lives. Development builds can point it at a stand-in server
+/// (see `dev/mock_rapidgator.py`) to try things without touching a real
+/// account; release builds always talk to Rapidgator.
+fn api_base() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(base) = std::env::var("ENLACETECH_API_BASE") {
+        if !base.trim().is_empty() {
+            return base.trim().trim_end_matches('/').to_owned();
+        }
+    }
+    BASE.to_owned()
+}
+
 #[derive(Debug, Clone)]
 pub enum ApiError {
     /// Rapidgator answered, and the answer was a refusal.
@@ -53,6 +66,7 @@ pub struct Parsed {
 #[derive(Clone)]
 pub struct Api {
     http: Client,
+    base: String,
 }
 
 impl Api {
@@ -62,7 +76,10 @@ impl Api {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .expect("no se pudo crear el cliente HTTP");
-        Self { http }
+        Self {
+            http,
+            base: api_base(),
+        }
     }
 
     pub fn http(&self) -> &Client {
@@ -73,7 +90,7 @@ impl Api {
     async fn call(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, ApiError> {
         let res = self
             .http
-            .post(format!("{BASE}/{path}"))
+            .post(format!("{}/{path}", self.base))
             .form(params)
             .timeout(Duration::from_secs(30))
             .send()
